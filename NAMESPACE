@@ -40,8 +40,6 @@ importFrom(ggplot2,
   ggplot_gtable,
   labs,
   margin,
-  scale_x_continuous,
-  scale_y_continuous,
   theme,
   xlab,
   ylab

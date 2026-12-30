@@ -114,3 +114,32 @@ test_that('a continuous axis is unaffected by the discrete path', {
                            scale_y_break(c(100, 200)), recording = FALSE),
                'not in the plot range')
 })
+
+test_that('discrete multi-break plots accept per-break numeric scales and hoist bottom axis title once', {
+  p_disc <- ggplot(dat, aes(x, y)) +
+    geom_col() +
+    labs(x = "Discrete Category Axis", y = "Measured Value") +
+    scale_x_break(c("a", "b"), scales = 2) +
+    scale_x_break(c("c", "d"), scales = 0.5)
+
+  g <- ggplotGrob(p_disc)
+  expect_s3_class(g, "gtable")
+
+  ## Collect all rendered text labels to verify bottom axis title is drawn once (not dropped or duplicated)
+  g_forced <- grid.force(g)
+  labels <- character(0)
+  walk <- function(z) {
+    if (inherits(z, "text") || inherits(z, "titleGrob")) {
+      lb <- as.character(z$label)
+      if (length(lb) > 0) labels <<- c(labels, lb[nzchar(lb)])
+    }
+    if (inherits(z, "gtable")) {
+      for (ch in z$grobs) walk(ch)
+    } else if (inherits(z, "gTree")) {
+      for (ch in z$children) walk(ch)
+    }
+  }
+  walk(g_forced)
+  expect_equal(sum(labels == "Discrete Category Axis"), 1L)
+  expect_equal(sum(labels == "Measured Value"), 1L)
+})

@@ -199,5 +199,59 @@ align_assembled_figure <- function(outer) {
             outer$heights[outer$layout$t[target]] <- sum(inner$heights[r])
         }
     }
+
+    ## Lift any collected guide-box cells out of `inner` into the matching
+    ## `guide-box-*` cells of `outer` so `ggplotGrob()` / `patchwork` / `cowplot`
+    ## retain single, inside, and multi-position legends while keeping `panel`
+    ## strictly bounded to `[rows, cols]`.
+    guide_idx <- which(grepl("^guide-box(-|$)", inner$layout$name))
+    for (gi in guide_idx) {
+        grob_g <- inner$grobs[[gi]]
+        if (!.is_active_guide_grob(grob_g)) next
+        glay <- inner$layout[gi, , drop = FALSE]
+        g_nm <- as.character(glay$name)
+        g_side <- if (grepl("^guide-box-(right|left|top|bottom|inside)$", g_nm)) {
+            sub("^guide-box-", "", g_nm)
+        } else if (glay$l > max(cols)) {
+            "right"
+        } else if (glay$r < min(cols)) {
+            "left"
+        } else if (glay$b < min(rows)) {
+            "top"
+        } else if (glay$t > max(rows)) {
+            "bottom"
+        } else {
+            "inside"
+        }
+
+        if (identical(g_side, "inside")) {
+            ## `guide-box-inside` spans `[rows, cols]` and is already preserved
+            ## inside `outer$grobs[[index]]` by `gtable_piece(inner, rows, cols)`.
+            next
+        }
+
+        target_nm <- paste0("guide-box-", g_side)
+        t_idx <- which(outer$layout$name == target_nm)[1]
+        if (is.na(t_idx) && g_side == "right") {
+            t_idx <- which(outer$layout$name == "guide-box")[1]
+        }
+        if (is.na(t_idx)) next
+
+        outer$grobs[[t_idx]] <- grob_g
+        if (g_side %in% c("right", "left")) {
+            w_mm <- grid::convertWidth(grid::grobWidth(grob_g), "mm", valueOnly = TRUE)
+            if (!is.finite(w_mm) || w_mm <= 0) {
+                w_mm <- grid::convertWidth(sum(inner$widths[seq(glay$l, glay$r)]), "mm", valueOnly = TRUE)
+            }
+            outer$widths[outer$layout$l[t_idx]] <- grid::unit(max(w_mm, 0), "mm")
+        } else if (g_side %in% c("top", "bottom")) {
+            h_mm <- grid::convertHeight(grid::grobHeight(grob_g), "mm", valueOnly = TRUE)
+            if (!is.finite(h_mm) || h_mm <= 0) {
+                h_mm <- grid::convertHeight(sum(inner$heights[seq(glay$t, glay$b)]), "mm", valueOnly = TRUE)
+            }
+            outer$heights[outer$layout$t[t_idx]] <- grid::unit(max(h_mm, 0), "mm")
+        }
+    }
+
     outer
 }

@@ -1,8 +1,10 @@
 ## function taken from ggtree
 #' @importFrom ggplot2 ggplot_build
-ggrange2 <- function (plot, var) {
+ggrange2 <- function (plot, var, gb = NULL) {
     var <- paste0("panel_scales_", var)
-    gb <- ggplot_build(plot)
+    if (is.null(gb)) {
+        gb <- ggplot_build(plot)
+    }
     scales <- gb$layout[[var]]
     limits <- scales[[1]]$limits
     if (!is.null(limits)){
@@ -27,12 +29,26 @@ ggrange2 <- function (plot, var) {
 }
 
 check_legend_position <- function(plot){
-    if (!is.null(plot$theme$legend.position)){
-        tm <- theme(legend.position=plot$theme$legend.position)
-    }else{
-        tm <- theme()
+    global_th <- ggplot2::theme_get()
+    default_pos <- ggplot2::theme_gray()$legend.position
+    pos <- plot$theme$legend.position
+    if (is.null(pos) && !identical(global_th$legend.position, default_pos)) {
+        pos <- global_th$legend.position
     }
-    return (tm)
+    extra <- list()
+    if (!is.null(pos)) {
+        extra$legend.position <- pos
+    }
+    for (nm in c("legend.position.inside", "legend.justification", "legend.justification.inside")) {
+        val <- if (!is.null(plot$theme[[nm]])) plot$theme[[nm]] else NULL
+        if (!is.null(val)) {
+            extra[[nm]] <- val
+        }
+    }
+    if (length(extra) == 0L) {
+        return(theme())
+    }
+    do.call(theme, extra)
 }
 
 #' @importFrom ggplot2 labs
@@ -143,7 +159,7 @@ as_datetime_break <- function(x, tz = NULL){
 }
 
 
-combine_range <- function(breaks, rangeres, scales, ticklabs){
+combine_range <- function(breaks, rangeres, scales, ticklabs, bridges = FALSE){
     if (rangeres$flagrev=="reverse"){
         rangeres$axis_range <- rev(-1 * (rangeres$axis_range))
     }
@@ -159,19 +175,21 @@ combine_range <- function(breaks, rangeres, scales, ticklabs){
             breaks <- rangeres$transfun(breaks)
         }
     }
-    res <- merge_intervals(breaks, scales, ticklabs)
+    res <- merge_intervals(breaks, scales, ticklabs, bridges = bridges)
     newbreaks <- res$breaks
     newscales <- res$scales
     newticklabs <- res$ticklabs
+    newbridges <- res$bridges
     newbreaks <- c(rangeres$axis_range[1], unlist(newbreaks), rangeres$axis_range[2])
     newbreaks <- lapply(data.frame(matrix(newbreaks, nrow=2)), function(i)i)
     check_break_range(newbreaks)
     if (rangeres$flagrev=="reverse"){
         newbreaks <- lapply(newbreaks, function(i)rev(i))
-        return(list(breaks=rev(newbreaks), scales=rev(newscales), 
-                    ticklabs=c(rev(newticklabs[-length(newticklabs)]), newticklabs[length(newticklabs)])))
+        return(list(breaks=rev(newbreaks), scales=rev(newscales),
+                    ticklabs=c(rev(newticklabs[-length(newticklabs)]), newticklabs[length(newticklabs)]),
+                    bridges=rev(newbridges)))
     }
-    return(list(breaks=newbreaks, scales=newscales, ticklabs=newticklabs))
+    return(list(breaks=newbreaks, scales=newscales, ticklabs=newticklabs, bridges=newbridges))
 }
 
 
@@ -192,21 +210,24 @@ check_break_range <- function(breaks){
     invisible(NULL)
 }
 
-merge_intervals <- function(breaks, scales, ticklabs){
+merge_intervals <- function(breaks, scales, ticklabs, bridges = FALSE){
     if (!inherits(breaks, "list")){
         breaks <- list(breaks)
     }
     if (!inherits(ticklabs, "list")){
         ticklabs <- list(ticklabs)
     }
+    bridges <- rep(vapply(as.list(bridges), isTRUE, logical(1)), length.out = length(breaks))
     newbreaks <- list()
     newscales <- list()
     newticklabs <- list()
+    newbridges <- logical(0)
     breaks <- lapply(breaks, function(i) sort(i))
     ind <- order(unlist(lapply(breaks, function(i)i[1])))
     scales <- scales[ind]
     breaks <- breaks[ind]
     ticklabs <- ticklabs[ind]
+    bridges <- bridges[ind]
     for (i in seq_len(length(breaks))){
         if (length(newbreaks) >= 1 && breaks[[i]][1] <= newbreaks[[length(newbreaks)]][2]){
             newbreaks[[length(newbreaks)]][2] <- max(newbreaks[[length(newbreaks)]][2], breaks[[i]][2])
@@ -222,13 +243,15 @@ merge_intervals <- function(breaks, scales, ticklabs){
                 newscales[[length(newscales)]] <- max(mergescales)
             }
             newticklabs[[length(newticklabs)]] <- mergeticks[[which.max(unlist(lapply(mergeticks, function(i)length(i))))]]
+            newbridges[length(newbridges)] <- newbridges[length(newbridges)] || isTRUE(bridges[i])
         }else{
             newbreaks <- c(newbreaks, list(breaks[[i]]))
             newscales <- c(newscales, list(scales[[i]]))
             newticklabs <- c(newticklabs, list(ticklabs[[i]]))
+            newbridges <- c(newbridges, isTRUE(bridges[i]))
         }
     }
-    return(list(breaks=newbreaks, scales=unlist(newscales), ticklabs=newticklabs))
+    return(list(breaks=newbreaks, scales=unlist(newscales), ticklabs=newticklabs, bridges=newbridges))
 }
 
 extract_axis_break <- function(object){
@@ -240,7 +263,7 @@ extract_axis_break <- function(object){
         ticklabs <- object$ticklabels
         space <- object$space
         symbol <- object$symbol
-        bridge <- object$bridge
+        bridges <- isTRUE(object$bridge)
     }else{
         axis <- object[[1]]$axis
         space <- object[[1]]$space
@@ -251,7 +274,7 @@ extract_axis_break <- function(object){
         ## marks belong to the axis: any of its breaks asking for them marks
         ## every gap of the axis (#87)
         symbol <- Find(Negate(is.null), lapply(object, function(i) i$symbol))
-        bridge <- object[[1]]$bridge
+        bridges <- vapply(object, function(i) isTRUE(i$bridge), logical(1))
     }
     return(list(
                 axis = axis,
@@ -261,7 +284,8 @@ extract_axis_break <- function(object){
                 scales = scales,
                 ticklabs = ticklabs,
                 symbol = symbol,
-                bridge = isTRUE(bridge)
+                bridge = any(bridges),
+                bridges = bridges
             ))
 }
 
@@ -384,10 +408,13 @@ split_discrete_range <- function(x, n){
     return(x)
 }
 
-split_discrete_scale <- function(limits, plot, axis='x'){
+split_discrete_scale <- function(limits, plot, axis='x', gb = NULL){
    var <- paste0("panel_scales_", axis)
-   gb <- ggplot_build(plot)
-   scales_axis_obj <- gb$layout[[var]][[1]]
+   if (is.null(gb)) {
+       gb <- ggplot_build(plot)
+   }
+   scales_axis_obj <- copy_ggproto(gb$layout[[var]][[1]])
+   scales_axis_obj$position <- if (axis == "x") "bottom" else "left"
    scales_axis_obj$limits <- limits
    plot <- plot + scales_axis_obj
    return(plot)
@@ -482,13 +509,25 @@ discrete_cut_relative_range <- function(idx, which, scales){
 ## number of levels plays the role of the range of a continuous panel.
 discrete_relative_range <- function(idx, scales){
     rel <- vapply(idx, length, numeric(1))
-    if ("free" %in% unlist(scales)){
+    if (length(rel) <= 1L) {
+        return(rel)
+    }
+    sc_vec <- unlist(scales)
+    if (length(sc_vec) == 1L && identical(as.character(sc_vec), "free")) {
         return(rep(1, length(rel)))
     }
-    if (is.numeric(scales) && length(scales) == 1 && scales != 1){
-        return(c(rel[1], rep(rel[1] * scales, length(rel) - 1)))
+    if (all(as.character(sc_vec) == "free")) {
+        return(rep(1, length(rel)))
     }
-    rel
+    sc_vec <- rep(as.list(scales), length.out = length(rel) - 1L)
+    others <- vapply(seq_along(sc_vec), function(k) {
+        s <- sc_vec[[k]]
+        if (identical(s, "fixed")) return(rel[k + 1L])
+        if (identical(s, "free")) return(rel[1L])
+        if (is_numeric(s) && length(s) == 1L) return(rel[1L] * as.numeric(s))
+        abort("The scales must be a numeric or one of 'fixed', 'free' !")
+    }, numeric(1))
+    c(rel[1L], others)
 }
 
 numeric2Date <- function(x) {

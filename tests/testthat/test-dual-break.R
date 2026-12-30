@@ -87,3 +87,50 @@ test_that("Dual axis rendering: Compatibility with various themes", {
   expect_error(print(base_p + theme_linedraw()), NA)
   expect_error(print(base_p + theme_classic()), NA)
 })
+
+test_that("Dual axis rendering supports coord_flip() and 2D bridges", {
+  dat_2d <- data.frame(
+    x = c(5, 5, 5, 45),
+    y = c(5, 95, 95, 95)
+  )
+
+  ## Inspect inner 2D assembled gtable for bridges across rows and columns
+  find_2d <- function(grob) {
+    if (inherits(grob, "gtable")) {
+      if (any(grepl("^ggbreak-bridge-", grob$layout$name))) return(grob)
+      for (ch in grob$grobs) {
+        r <- find_2d(ch)
+        if (!is.null(r)) return(r)
+      }
+    } else if (inherits(grob, "gTree")) {
+      for (ch in grob$children) {
+        r <- find_2d(ch)
+        if (!is.null(r)) return(r)
+      }
+    }
+    NULL
+  }
+
+  ## 1. coord_flip() on dual-axis break places x breaks vertically and y breaks horizontally
+  p_flip <- ggplot(dat_2d, aes(x, y)) +
+    geom_path() +
+    scale_x_break(c(10, 40), expand = FALSE, bridge = TRUE) +
+    scale_y_break(c(20, 80), expand = FALSE, bridge = TRUE) +
+    coord_flip()
+
+  g_flip <- ggplotGrob(p_flip)
+  expect_s3_class(g_flip, "gtable")
+  gt_flip <- find_2d(g_flip)
+  expect_false(is.null(gt_flip))
+  expect_equal(sum(grepl("^ggbreak-bridge-", gt_flip$layout$name)), 2L)
+
+  ## 2. Standard 2D dual break with horizontal and vertical bridges
+  p_2d <- ggplot(dat_2d, aes(x, y)) +
+    geom_path() +
+    scale_x_break(c(10, 40), expand = FALSE, bridge = TRUE) +
+    scale_y_break(c(20, 80), expand = FALSE, bridge = TRUE)
+  gt_2d <- find_2d(ggplotGrob(p_2d))
+  expect_false(is.null(gt_2d))
+  ## Vertical segment crosses y-break in col 1, horizontal segment crosses x-break in top row
+  expect_equal(sum(grepl("^ggbreak-bridge-", gt_2d$layout$name)), 2L)
+})
