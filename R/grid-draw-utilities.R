@@ -179,16 +179,77 @@ facet_spacing <- function(plot, dim) {
     if (is.null(u) || !grid::is.unit(u)) grid::unit(5.5, "pt") else u
 }
 
-## the legend a built gtable draws, and where `ggplot2` put it
+.is_active_guide_grob <- function(g) {
+    if (is.null(g) || inherits(g, "zeroGrob") || inherits(g, "null")) {
+        return(FALSE)
+    }
+    if (inherits(g, "gtable")) {
+        if (length(g$grobs) == 0L) return(FALSE)
+        return(any(vapply(g$grobs, .is_active_guide_grob, logical(1))))
+    }
+    if (inherits(g, "gTree") && length(g$children) > 0L) {
+        return(any(vapply(as.list(g$children), .is_active_guide_grob, logical(1))))
+    }
+    TRUE
+}
+
+## the legend(s) a built gtable draws, and where `ggplot2` put them
 facet_guide_box <- function(g) {
     lay <- g$layout
-    for (j in grep("^guide-box", lay$name)) {
-        if (!inherits(g$grobs[[j]], "zeroGrob")) {
-            return(list(grob = g$grobs[[j]],
-                        position = sub("^guide-box-?", "", lay$name[j])))
+    out <- list()
+    for (j in grep("^guide-box(-|$)", lay$name)) {
+        if (.is_active_guide_grob(g$grobs[[j]])) {
+            pos <- sub("^guide-box-?", "", lay$name[j])
+            if (!nzchar(pos)) pos <- "right"
+            out[[length(out) + 1L]] <- list(grob = g$grobs[[j]], position = pos)
         }
     }
-    NULL
+    if (length(out) == 0L) return(NULL)
+    if (length(out) == 1L) return(out[[1L]])
+    out
+}
+
+## Detect when `patchwork`'s `guides = "collect"` would lose or collapse guides:
+## 1) `legend.position = "inside"` (dropped completely by `patchwork`), or
+## 2) per-guide `guide_legend(position = ...)` overrides in ggplot2 >= 3.5 / 4.0
+##    (flattened into a single side by `patchwork`).
+## Ordinary single-position outer legends return FALSE in O(1) so default plots
+## keep `patchwork`'s exact pixel layout.
+.needs_manual_guide_box <- function(plot) {
+    pos <- tryCatch(plot$theme$legend.position, error = function(e) NULL)
+    if (is.null(pos)) {
+        pos <- tryCatch(ggplot2::theme_get()$legend.position, error = function(e) NULL)
+    }
+    if (identical(pos, "inside")) {
+        return(TRUE)
+    }
+    g_list <- tryCatch(plot$guides$guides, error = function(e) NULL)
+    if (length(g_list) > 0L) {
+        for (gd in g_list) {
+            g_pos <- if (inherits(gd, "Guide")) gd$params$position else if (is.list(gd)) gd$position else NULL
+            if (!is.null(g_pos) && !inherits(g_pos, "waiver")) return(TRUE)
+        }
+    }
+    if (!is.null(plot$scales) && length(plot$scales$scales) > 0L) {
+        for (sc in plot$scales$scales) {
+            gd <- sc$guide
+            g_pos <- if (inherits(gd, "Guide")) gd$params$position else if (is.list(gd)) gd$position else NULL
+            if (!is.null(g_pos) && !inherits(g_pos, "waiver")) return(TRUE)
+        }
+    }
+    FALSE
+}
+
+.extract_manual_guide_box <- function(plot, gb = NULL) {
+    if (!.needs_manual_guide_box(plot)) {
+        return(NULL)
+    }
+    if (is.null(gb)) {
+        gb <- ggplot2::ggplot_build(plot)
+    }
+    gt <- tryCatch(ggplot2::ggplot_gtable(gb), error = function(e) NULL)
+    if (is.null(gt)) return(NULL)
+    facet_guide_box(gt)
 }
 
 ## Give the cell a piece draws its panel in the share of the figure that its
@@ -264,33 +325,44 @@ nest_facet_windows <- function(gglist, sizes, dim, marks = FALSE) {
 ## `nest_facet_windows()` builds; the two are reduced to the same thing here.
 add_facet_guide_box <- function(pg, guide) {
     pgt <- if (inherits(pg, "gtable")) pg else patchwork::patchworkGrob(pg)
-    if (is.null(guide) || !guide$position %in% c("right", "left", "top", "bottom")) {
+    if (is.null(guide)) {
         return(pgt)
     }
-    lay <- pgt$layout
-    panels <- grepl("^panel", lay$name)
-    if (!any(panels)) return(pgt)
-    top <- min(lay$t[panels]); bottom <- max(lay$b[panels])
-    left <- min(lay$l[panels]); right <- max(lay$r[panels])
+    guides_list <- if (!is.null(guide$grob) && !is.null(guide$position)) list(guide) else guide
+    for (gd in guides_list) {
+        if (is.null(gd) || !gd$position %in% c("right", "left", "top", "bottom", "inside")) {
+            next
+        }
+        lay <- pgt$layout
+        panels <- grepl("^panel", lay$name)
+        if (!any(panels)) next
+        top <- min(lay$t[panels]); bottom <- max(lay$b[panels])
+        left <- min(lay$l[panels]); right <- max(lay$r[panels])
+        cell_nm <- if (gd$position == "bottom" || length(guides_list) == 1L) "guide-box" else paste0("guide-box-", gd$position)
 
-    if (guide$position %in% c("right", "left")) {
-        size <- grid::convertWidth(grid::grobWidth(guide$grob), "mm", valueOnly = TRUE)
-        pgt <- gtable::gtable_add_cols(
-            pgt, grid::unit(size, "mm"),
-            pos = if (guide$position == "right") -1 else 0)
-        col <- if (guide$position == "right") ncol(pgt) else 1
-        pgt <- gtable::gtable_add_grob(pgt, guide$grob, t = top, b = bottom,
-                                       l = col, r = col, clip = "off",
-                                       name = "guide-box")
-    } else {
-        size <- grid::convertHeight(grid::grobHeight(guide$grob), "mm", valueOnly = TRUE)
-        pgt <- gtable::gtable_add_rows(
-            pgt, grid::unit(size, "mm"),
-            pos = if (guide$position == "bottom") -1 else 0)
-        row <- if (guide$position == "bottom") nrow(pgt) else 1
-        pgt <- gtable::gtable_add_grob(pgt, guide$grob, t = row, b = row,
-                                       l = left, r = right, clip = "off",
-                                       name = "guide-box")
+        if (gd$position %in% c("right", "left")) {
+            size <- grid::convertWidth(grid::grobWidth(gd$grob), "mm", valueOnly = TRUE)
+            pgt <- gtable::gtable_add_cols(
+                pgt, grid::unit(size, "mm"),
+                pos = if (gd$position == "right") -1 else 0)
+            col <- if (gd$position == "right") ncol(pgt) else 1
+            pgt <- gtable::gtable_add_grob(pgt, gd$grob, t = top, b = bottom,
+                                           l = col, r = col, clip = "off",
+                                           name = cell_nm)
+        } else if (gd$position %in% c("bottom", "top")) {
+            size <- grid::convertHeight(grid::grobHeight(gd$grob), "mm", valueOnly = TRUE)
+            pgt <- gtable::gtable_add_rows(
+                pgt, grid::unit(size, "mm"),
+                pos = if (gd$position == "bottom") -1 else 0)
+            row <- if (gd$position == "bottom") nrow(pgt) else 1
+            pgt <- gtable::gtable_add_grob(pgt, gd$grob, t = row, b = row,
+                                           l = left, r = right, clip = "off",
+                                           name = cell_nm)
+        } else {
+            pgt <- gtable::gtable_add_grob(pgt, gd$grob, t = top, b = bottom,
+                                           l = left, r = right, clip = "off",
+                                           z = Inf, name = "guide-box-inside")
+        }
     }
     pgt
 }
@@ -303,6 +375,9 @@ add_facet_guide_box <- function(pg, guide) {
 ## `ggplot2` draws it between the panel and the legend, see #53.
 bottom_legend <- function(plot) {
     pos <- tryCatch(plot$theme$legend.position, error = function(e) NULL)
+    if (is.null(pos)) {
+        pos <- tryCatch(ggplot2::theme_get()$legend.position, error = function(e) NULL)
+    }
     is.character(pos) && length(pos) == 1L && pos == "bottom"
 }
 
@@ -472,18 +547,13 @@ strip_theme <- function(plot, axis){
 
 #' @importFrom ggplot2 margin
 first_margin_theme <- function(axis, margin, rev){
-    if (rev == "reverse"){
-      fmg_theme <- switch(axis,
-        x = theme(plot.margin = margin(l = margin/2, unit = "cm")),
-        y = theme(plot.margin = margin(b = margin/2, unit = "cm")),
-      )
-    }else{
-      fmg_theme <- switch(axis,
-        x = theme(plot.margin = margin(r = margin/2, unit = "cm")),
-        y = theme(plot.margin = margin(t = margin/2, unit = "cm"))
-      )
-    }
-    return (fmg_theme)
+    ## `combine_range()` already orders the windows so `p1` ("first") is always
+    ## the leftmost (for x) or bottommost (for y) window, so `margin / 2` always
+    ## belongs on its interior face (`r` for x, `t` for y).
+    switch(axis,
+      x = theme(plot.margin = margin(r = margin/2, unit = "cm")),
+      y = theme(plot.margin = margin(t = margin/2, unit = "cm"))
+    )
 }
 
 other_margin_theme <- function(axis, margin){
@@ -494,17 +564,10 @@ other_margin_theme <- function(axis, margin){
 }
 
 last_margin_theme <- function(axis, margin, rev){
-    if (rev == "reverse"){
-      lmg_theme <- switch(axis,
-        x = theme(plot.margin = margin(r=margin/2, unit = "cm")),
-        y = theme(plot.margin = margin(t=margin/2, unit = "cm"))
-      )
-    }else{
-      lmg_theme <- switch(axis,
-        x = theme(plot.margin = margin(l = margin/2, unit = "cm")),
-        y = theme(plot.margin = margin(b = margin/2, unit = "cm"))
-      )
-    }
+    switch(axis,
+      x = theme(plot.margin = margin(l = margin/2, unit = "cm")),
+      y = theme(plot.margin = margin(b = margin/2, unit = "cm"))
+    )
 }
 
 check_strip_pos <- function(plot, type){
@@ -598,7 +661,8 @@ is_numeric <- function(x) {
 check_xy_intercept <- function(plot){
     confuse_xy_labs <- c("xend", "xmax", "xmin", "xintercept", 
                          "yend", "ymax", "ymin", "yintercept")
-    index <- confuse_xy_labs[confuse_xy_labs %in% names(ggplot_build(plot)$plot$labels)]
+    present_labs <- union(names(plot$labels), names(ggplot2::get_labs(plot)))
+    index <- confuse_xy_labs[confuse_xy_labs %in% present_labs]
     if (length(index) == 0){
        return(plot)
     }
@@ -653,17 +717,39 @@ copy_ggproto <- function(x){
     return(new)
 }
 
+clone_plot_scales <- function(plot) {
+    if (!is.null(plot$scales) && is.function(plot$scales$clone)) {
+        plot$scales <- plot$scales$clone()
+    }
+    plot
+}
+
+set_subplot_ticklabels <- function(subplot, scaleind, ticks) {
+    if (is.null(ticks) || is.null(scaleind)) {
+        return(subplot)
+    }
+    subplot <- clone_plot_scales(subplot)
+    sc <- copy_ggproto(subplot$scales$scales[[scaleind]])
+    sc$breaks <- ticks
+    sc$labels <- ticks
+    subplot$scales$scales[[scaleind]] <- sc
+    subplot
+}
+
 ## `find_scale_index()` only reports the scales that the plot carries, so a plot
 ## which relies on the scale that `ggplot2` creates from the data has none, and
 ## adding a plain continuous scale then replaces that automatic one.  This
 ## changes the axis of anything that is not a plain number: a date or datetime
 ## axis is drawn as numbers (days or seconds since the epoch) afterwards.  Take
 ## the automatic scale from `ggplot_build()` instead and only override the parts
-## that are asked for.  `ggplot_build()` clones the scales of the plot, so the
-## object returned here can be modified without touching the input plot.
-auto_axis_scale <- function(plot, axis, expand = NULL){
+## that are asked for.  Clone the extracted scale so multiple callers sharing a
+## pre-built `gb` never mutate one another's `Scale` ggproto environment.
+auto_axis_scale <- function(plot, axis, expand = NULL, gb = NULL){
    var <- paste0("panel_scales_", axis)
-   scale_obj <- ggplot_build(plot)$layout[[var]][[1]]
+   if (is.null(gb)) {
+       gb <- ggplot_build(plot)
+   }
+   scale_obj <- copy_ggproto(gb$layout[[var]][[1]])
    ## building a plot whose coordinate is flipped moves the scale to the other
    ## side of the panel, and a scale that sits perpendicular to its own axis
    ## loses its guide when it is put back into a plot, so restore the position
@@ -676,9 +762,9 @@ auto_axis_scale <- function(plot, axis, expand = NULL){
    return(scale_obj)
 }
 
-add_expand <- function(plot, expand, axis){
+add_expand <- function(plot, expand, axis, gb = NULL){
    expand <- convert_expand(expand=expand)
-   plot <- suppressWarnings(plot + auto_axis_scale(plot, axis, expand))
+   plot <- suppressWarnings(plot + auto_axis_scale(plot, axis, expand, gb = gb))
    return(plot)
 }
 
@@ -721,14 +807,11 @@ subplot_theme_2d <- function(plot, col_type, row_type, margin_x, margin_y, rev_x
         te <- te + strip_theme(plot, axis = "y")
     }
 
-    # Combined margins from both axes
+    # Combined margins from both axes: interior faces always carry margin / 2
     l <- if (col_type == "first") 0 else margin_x / 2
     r <- if (col_type == "last")  0 else margin_x / 2
     t <- if (row_type == "last")  0 else margin_y / 2
     b <- if (row_type == "first") 0 else margin_y / 2
-
-    if (rev_x == "reverse") { tmp <- l; l <- r; r <- tmp }
-    if (rev_y == "reverse") { tmp <- t; t <- b; b <- tmp }
 
     te <- te + theme(plot.margin = margin(t = t, r = r, b = b, l = l, unit = "cm"))
 
@@ -785,18 +868,21 @@ element_grob.element_partial_rect <- function(element, ...) {
 ## Replace panel.border rectangle with a partial-rect that draws only
 ## the outer-facing edges of each cell in the 2D grid.
 .border_theme_2d <- function(plot, col_type, row_type) {
-    # Resolve panel.border from plot theme + global default
-    full_theme <- ggplot2::theme_get() + plot$theme
-    border <- full_theme$panel.border
+    full_theme <- ggplot2::complete_theme(plot$theme)
+    border <- tryCatch(ggplot2::calc_element("panel.border", full_theme), error = function(e) NULL)
     if (is.null(border) || inherits(border, "element_blank")) {
         return(NULL)
     }
 
-    # Extract border appearance
+    # Extract border appearance (including inherited rect properties on ggplot2 4.0 S7)
     border_colour <- if (!is.null(border$colour)) border$colour else "grey20"
-    border_lw <- if (!is.null(border$linewidth)) border$linewidth
-                 else if (!is.null(border$size)) border$size
+    if (length(border_colour) == 1L && is.na(border_colour)) {
+        return(NULL)
+    }
+    border_lw <- if (!is.null(border$linewidth) && length(border$linewidth) > 0L) border$linewidth
+                 else if (!is.null(border$size) && length(border$size) > 0L) border$size
                  else 0.5
+    border_lty <- if (!is.null(border$linetype) && length(border$linetype) > 0L) border$linetype else 1
 
     # Draw only outer-facing edges of the grid perimeter
     sides <- character(0)
@@ -807,7 +893,8 @@ element_grob.element_partial_rect <- function(element, ...) {
 
     theme(
         panel.border = element_partial_rect(
-            colour = border_colour, linewidth = border_lw, sides = sides
+            colour = border_colour, linewidth = border_lw,
+            linetype = border_lty, sides = sides
         )
     )
 }
@@ -867,18 +954,19 @@ polyline_groups <- function(grob) {
 ## where one line crosses `level`, given as a value of the *other* coordinate;
 ## a line that doubles back crosses it more than once
 cross_within <- function(u, v, level) {
-    out <- numeric(0)
-    for (i in seq_len(length(u) - 1)) {
-        u0 <- u[i]
-        u1 <- u[i + 1]
-        if (is.na(u0) || is.na(u1) || u0 == u1) next
-        if ((u0 - level) * (u1 - level) <= 0) {
-            out <- c(out, v[i] + (level - u0) / (u1 - u0) * (v[i + 1] - v[i]))
-        }
-    }
+    n <- length(u)
+    if (n < 2L) return(numeric(0))
+    u0 <- u[-n]
+    u1 <- u[-1L]
+    hit <- !is.na(u0) & !is.na(u1) & (u0 != u1) & ((u0 - level) * (u1 - level) <= 0)
+    if (!any(hit)) return(numeric(0))
+    v0 <- v[-n][hit]
+    v1 <- v[-1L][hit]
+    u0h <- u0[hit]
+    u1h <- u1[hit]
     ## a point that sits exactly on the level is reported by the segment before
     ## it and by the segment after it, and both give the same value
-    unique(out)
+    unique(v0 + (level - u0h) / (u1h - u0h) * (v1 - v0))
 }
 
 ## the crossings of every line of the grob, one vector per line
@@ -890,59 +978,232 @@ polyline_cross <- function(grob, axis, level) {
     lapply(polyline_groups(grob), function(i) cross_within(u[i], v[i], level))
 }
 
+## Extract group-specific gpar for polyline group `gi` out of `n_groups` (or
+## first vertex `first_vertex` out of `n_pts`) so multi-group colored/styled
+## lines keep their own bridge color, linewidth, linetype, and alpha.
+.slice_polyline_gp <- function(gp, gi, n_groups, first_vertex, n_pts) {
+    if (is.null(gp) || length(gp) == 0L) return(gp)
+    out <- gp
+    for (nm in names(gp)) {
+        val <- gp[[nm]]
+        lv <- length(val)
+        if (lv <= 1L) next
+        if (lv == n_groups) {
+            out[[nm]] <- val[gi]
+        } else if (lv == n_pts) {
+            out[[nm]] <- val[first_vertex]
+        } else {
+            out[[nm]] <- val[((gi - 1L) %% lv) + 1L]
+        }
+    }
+    class(out) <- class(gp)
+    out
+}
+
+## Trace contiguous subpaths of one polyline group across a single break gap.
+## `d_a <= 0` means inside/beyond window A; `d_b <= 0` means inside/beyond
+## window B; `d_a > 0 & d_b > 0` means strictly inside the break gap between A
+## and B.  Only subpaths that exit one side and enter the OPPOSITE side (staying
+## inside `[0, 1]` on the perpendicular coordinate `v`) produce a bridge, so
+## peaks/excursions that enter a break and return to the same window never
+## mispair with later crossings.
+.trace_gap_bridges <- function(d_a, d_b, v) {
+    m_len <- length(v)
+    if (m_len < 2L) return(list())
+    pairs <- list()
+    active_side <- 0L  # 1L = exited A toward B, 2L = exited B toward A
+    active_v <- NA_real_
+
+    for (m in seq_len(m_len - 1L)) {
+        da0 <- d_a[m]; da1 <- d_a[m + 1L]
+        db0 <- d_b[m]; db1 <- d_b[m + 1L]
+        v0 <- v[m]; v1 <- v[m + 1L]
+        if (anyNA(c(da0, da1, db0, db1, v0, v1))) {
+            active_side <- 0L
+            next
+        }
+
+        ## Direct single-segment jump across the entire gap (A -> B or B -> A)
+        if (da0 <= 0 && db1 <= 0 && da1 > 0 && db0 > 0) {
+            va <- if (da1 == da0) v0 else v0 + (0 - da0) / (da1 - da0) * (v1 - v0)
+            vb <- if (db1 == db0) v1 else v0 + (0 - db0) / (db1 - db0) * (v1 - v0)
+            if (is.finite(va) && is.finite(vb) && va >= -1e-6 && va <= 1 + 1e-6 &&
+                vb >= -1e-6 && vb <= 1 + 1e-6) {
+                pairs[[length(pairs) + 1L]] <- c(va = min(max(va, 0), 1), vb = min(max(vb, 0), 1))
+            }
+            active_side <- 0L
+            next
+        }
+        if (db0 <= 0 && da1 <= 0 && db1 > 0 && da0 > 0) {
+            vb <- if (db1 == db0) v0 else v0 + (0 - db0) / (db1 - db0) * (v1 - v0)
+            va <- if (da1 == da0) v1 else v0 + (0 - da0) / (da1 - da0) * (v1 - v0)
+            if (is.finite(va) && is.finite(vb) && va >= -1e-6 && va <= 1 + 1e-6 &&
+                vb >= -1e-6 && vb <= 1 + 1e-6) {
+                pairs[[length(pairs) + 1L]] <- c(va = min(max(va, 0), 1), vb = min(max(vb, 0), 1))
+            }
+            active_side <- 0L
+            next
+        }
+
+        ## Multi-vertex subpath entering the gap from A (da0 <= 0 -> da1 > 0, while db1 > 0)
+        if (da0 <= 0 && da1 > 0 && db1 > 0) {
+            active_side <- 1L
+            active_v <- v0 + (0 - da0) / (da1 - da0) * (v1 - v0)
+            next
+        }
+        ## Entering the gap from B (db0 <= 0 -> db1 > 0, while da1 > 0)
+        if (db0 <= 0 && db1 > 0 && da1 > 0) {
+            active_side <- 2L
+            active_v <- v0 + (0 - db0) / (db1 - db0) * (v1 - v0)
+            next
+        }
+
+        ## Exiting the gap into B (db0 > 0 -> db1 <= 0)
+        if (active_side != 0L && db0 > 0 && db1 <= 0) {
+            if (active_side == 1L) {
+                vb <- v0 + (0 - db0) / (db1 - db0) * (v1 - v0)
+                va <- active_v
+                if (is.finite(va) && is.finite(vb) && va >= -1e-6 && va <= 1 + 1e-6 &&
+                    vb >= -1e-6 && vb <= 1 + 1e-6) {
+                    pairs[[length(pairs) + 1L]] <- c(va = min(max(va, 0), 1), vb = min(max(vb, 0), 1))
+                }
+            }
+            ## If active_side == 2L, the curve entered from B and returned to B (excursion): discard!
+            active_side <- 0L
+            next
+        }
+
+        ## Exiting the gap into A (da0 > 0 -> da1 <= 0)
+        if (active_side != 0L && da0 > 0 && da1 <= 0) {
+            if (active_side == 2L) {
+                va <- v0 + (0 - da0) / (da1 - da0) * (v1 - v0)
+                vb <- active_v
+                if (is.finite(va) && is.finite(vb) && va >= -1e-6 && va <= 1 + 1e-6 &&
+                    vb >= -1e-6 && vb <= 1 + 1e-6) {
+                    pairs[[length(pairs) + 1L]] <- c(va = min(max(va, 0), 1), vb = min(max(vb, 0), 1))
+                }
+            }
+            ## If active_side == 1L, the curve entered from A and returned to A (excursion): discard!
+            active_side <- 0L
+            next
+        }
+    }
+    pairs
+}
+
 ## draw the hidden piece of every line that crosses a break, see #33
-add_line_bridges <- function(pg, along) {
+add_line_bridges <- function(pg, along, bridges = NULL) {
     gt <- if (inherits(pg, "gtable")) pg else patchwork::patchworkGrob(pg)
     panels <- which(grepl("^panel-[0-9]+$", gt$layout$name))
     if (length(panels) < 2) {
         return(pg)
     }
-    ## `along` is the direction the windows are laid out in, which is the
-    ## direction perpendicular to the axis that was broken
-    pos <- if (along == "row") gt$layout$t[panels] else gt$layout$l[panels]
-    panels <- panels[order(pos)]
+    p_lay <- gt$layout[panels, , drop = FALSE]
 
-    for (i in seq_len(length(panels) - 1)) {
-        a <- gt$layout[panels[i], , drop = FALSE]
-        b <- gt$layout[panels[i + 1], , drop = FALSE]
+    ## Collect adjacent panel pairs along `along` ("row" pairs vertically stacked
+    ## cells in the same column; "col" pairs horizontal cells in the same row),
+    ## so both 1D multi-break stacks and 2D dual-break grids are handled cleanly.
+    adj_pairs <- list()
+    if (along == "row") {
+        u_cols <- sort(unique(p_lay$l))
+        for (col_val in u_cols) {
+            sub_idx <- which(p_lay$l == col_val)
+            sub_idx <- sub_idx[order(p_lay$t[sub_idx])]
+            if (length(sub_idx) >= 2L) {
+                for (g_idx in seq_len(length(sub_idx) - 1L)) {
+                    if (is.null(bridges) || (g_idx <= length(bridges) && isTRUE(bridges[g_idx]))) {
+                        adj_pairs[[length(adj_pairs) + 1L]] <- list(
+                            pa = panels[sub_idx[g_idx]],
+                            pb = panels[sub_idx[g_idx + 1L]],
+                            gap_idx = length(adj_pairs) + 1L
+                        )
+                    }
+                }
+            }
+        }
+    } else {
+        u_rows <- sort(unique(p_lay$t))
+        for (row_val in u_rows) {
+            sub_idx <- which(p_lay$t == row_val)
+            sub_idx <- sub_idx[order(p_lay$l[sub_idx])]
+            if (length(sub_idx) >= 2L) {
+                for (g_idx in seq_len(length(sub_idx) - 1L)) {
+                    if (is.null(bridges) || (g_idx <= length(bridges) && isTRUE(bridges[g_idx]))) {
+                        adj_pairs[[length(adj_pairs) + 1L]] <- list(
+                            pa = panels[sub_idx[g_idx]],
+                            pb = panels[sub_idx[g_idx + 1L]],
+                            gap_idx = length(adj_pairs) + 1L
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (length(adj_pairs) == 0L) {
+        return(pg)
+    }
+
+    for (pr in adj_pairs) {
+        i <- pr$gap_idx
+        a <- gt$layout[pr$pa, , drop = FALSE]
+        b <- gt$layout[pr$pb, , drop = FALSE]
         if (along == "row") {
-            ## the windows are stacked, so the upper one is left across its
-            ## bottom edge and the lower one is entered across its top edge
-            gap <- seq(a$b + 1, b$t - 1)
-            if (!length(gap)) next
+            if (b$t - a$b <= 1L) next
+            gap <- seq(a$b + 1L, b$t - 1L)
             axis <- "y"
-            a_level <- 0
-            b_level <- 1
             t <- min(gap); bb <- max(gap); l <- a$l; r <- a$r
         } else {
-            gap <- seq(a$r + 1, b$l - 1)
-            if (!length(gap)) next
+            if (b$l - a$r <= 1L) next
+            gap <- seq(a$r + 1L, b$l - 1L)
             axis <- "x"
-            a_level <- 1
-            b_level <- 0
             t <- a$t; bb <- a$b; l <- min(gap); r <- max(gap)
         }
 
-        a_lines <- bridge_lines(gt$grobs[[panels[i]]])
-        b_lines <- bridge_lines(gt$grobs[[panels[i + 1]]])
+        a_lines <- bridge_lines(gt$grobs[[pr$pa]])
+        b_lines <- bridge_lines(gt$grobs[[pr$pb]])
         n <- min(length(a_lines), length(b_lines))
-        if (n == 0) next
+        if (n == 0L) next
 
         for (k in seq_len(n)) {
-            ca <- polyline_cross(a_lines[[k]], axis, a_level)
-            cb <- polyline_cross(b_lines[[k]], axis, b_level)
-            ## pair the crossings line by line: one line may cross the edge
-            ## while another of the same layer does not
-            for (gi in seq_len(min(length(ca), length(cb)))) {
-                for (j in seq_len(min(length(ca[[gi]]), length(cb[[gi]])))) {
+            ga <- a_lines[[k]]
+            gb_line <- b_lines[[k]]
+            xa <- as.numeric(ga$x); ya <- as.numeric(ga$y)
+            xb <- as.numeric(gb_line$x); yb <- as.numeric(gb_line$y)
+            grps_a <- polyline_groups(ga)
+            grps_b <- polyline_groups(gb_line)
+            n_grp <- min(length(grps_a), length(grps_b))
+
+            for (gi in seq_len(n_grp)) {
+                ia <- grps_a[[gi]]
+                ib <- grps_b[[gi]]
+                gp_gi <- .slice_polyline_gp(ga$gp, gi, length(grps_a), ia[1L], length(xa))
+
+                if (length(ia) == length(ib)) {
+                    ua <- if (axis == "x") xa[ia] else ya[ia]
+                    ub <- if (axis == "x") xb[ib] else yb[ib]
+                    vv <- if (axis == "x") ya[ia] else xa[ia]
+                    d_a <- if (along == "row") -ua else (ua - 1)
+                    d_b <- if (along == "row") (ub - 1) else -ub
+                    crossings <- .trace_gap_bridges(d_a, d_b, vv)
+                } else {
+                    ca <- cross_within(if (axis == "x") xa[ia] else ya[ia],
+                                       if (axis == "x") ya[ia] else xa[ia],
+                                       if (along == "row") 0 else 1)
+                    cb <- cross_within(if (axis == "x") xb[ib] else yb[ib],
+                                       if (axis == "x") yb[ib] else xb[ib],
+                                       if (along == "row") 1 else 0)
+                    m_c <- min(length(ca), length(cb))
+                    crossings <- lapply(seq_len(m_c), function(j) c(va = ca[j], vb = cb[j]))
+                }
+
+                for (j in seq_along(crossings)) {
+                    va <- crossings[[j]][["va"]]
+                    vb <- crossings[[j]][["vb"]]
                     seg <- if (along == "row") {
-                        grid::segmentsGrob(cb[[gi]][j], 0, ca[[gi]][j], 1,
-                                           default.units = "npc",
-                                           gp = a_lines[[k]]$gp)
+                        grid::segmentsGrob(vb, 0, va, 1, default.units = "npc", gp = gp_gi)
                     } else {
-                        grid::segmentsGrob(0, cb[[gi]][j], 1, ca[[gi]][j],
-                                           default.units = "npc",
-                                           gp = a_lines[[k]]$gp)
+                        grid::segmentsGrob(0, va, 1, vb, default.units = "npc", gp = gp_gi)
                     }
                     gt <- gtable::gtable_add_grob(
                         gt, seg, t = t, b = bb, l = l, r = r, clip = "off",

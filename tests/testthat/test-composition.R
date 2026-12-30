@@ -130,3 +130,71 @@ test_that('the panel `patchwork` aligns against is the plot area alone (#46)', {
         expect_gt(convertHeight(g$heights[g$layout$t[bi]], 'mm', valueOnly = TRUE), 0)
     }
 })
+
+grob_text_labels <- function(g) {
+    g <- grid.force(g)
+    out <- character(0)
+    walk <- function(x) {
+        if (inherits(x, "text") || inherits(x, "titleGrob")) {
+            lb <- as.character(x$label)
+            if (length(lb) > 0) out <<- c(out, lb[nzchar(lb)])
+        }
+        if (inherits(x, "gtable")) {
+            for (ch in x$grobs) walk(ch)
+        } else if (inherits(x, "gTree")) {
+            for (ch in x$children) walk(ch)
+        }
+    }
+    walk(g)
+    out
+}
+
+test_that('`ggplotGrob()` retains outer, multi-position, and inside legends without breaking panel alignment', {
+    dat <- data.frame(
+        x = 1:12,
+        y = c(1:4, 21:24, 5:8),
+        grp = rep(c("Alpha", "Beta"), 6),
+        shp = rep(c("Circle", "Square", "Triangle"), 4)
+    )
+
+    ## 1. Standard outer legend (right / bottom / top / left)
+    for (pos in c("right", "bottom", "top", "left")) {
+        p_pos <- ggplot(dat, aes(x, y, colour = grp)) +
+            geom_point() +
+            theme(legend.position = pos) +
+            scale_y_break(c(10, 20))
+        g_pos <- ggplotGrob(p_pos)
+        txt <- grob_text_labels(g_pos)
+        expect_equal(sum(txt == "Alpha"), 1L, info = pos)
+        expect_equal(sum(txt == "Beta"), 1L, info = pos)
+    }
+
+    ## 2. ggplot2 4.0 multi-position guides: colour on right AND shape on bottom
+    p_multi <- ggplot(dat, aes(x, y, colour = grp, shape = shp)) +
+        geom_point() +
+        guides(
+            colour = guide_legend(position = "right"),
+            shape = guide_legend(position = "bottom")
+        ) +
+        scale_y_break(c(10, 20))
+    g_multi <- ggplotGrob(p_multi)
+    txt_multi <- grob_text_labels(g_multi)
+    expect_equal(sum(txt_multi == "Alpha"), 1L)
+    expect_equal(sum(txt_multi == "Triangle"), 1L)
+    gb_right <- which(g_multi$layout$name == "guide-box-right")[1]
+    gb_bottom <- which(g_multi$layout$name == "guide-box-bottom")[1]
+    expect_false(is.na(gb_right))
+    expect_false(is.na(gb_bottom))
+    expect_false(inherits(g_multi$grobs[[gb_right]], "zeroGrob"))
+    expect_false(inherits(g_multi$grobs[[gb_bottom]], "zeroGrob"))
+
+    ## 3. Inside legend (`legend.position = "inside"`)
+    p_inside <- ggplot(dat, aes(x, y, colour = grp)) +
+        geom_point() +
+        theme(legend.position = "inside", legend.position.inside = c(0.8, 0.25)) +
+        scale_y_break(c(10, 20))
+    g_inside <- ggplotGrob(p_inside)
+    txt_inside <- grob_text_labels(g_inside)
+    expect_equal(sum(txt_inside == "Alpha"), 1L)
+    expect_equal(sum(txt_inside == "Beta"), 1L)
+})

@@ -291,3 +291,32 @@ test_that("break marks of a faceted plot go between windows, not between facets"
     expect_equal(sort(sub("^ggbreak-mark-([a-z]+)-.*$", "\\1", marks)),
                  c("left", "left", "right", "right"))
 })
+
+test_that("reassembled `facet_grid()` preserves multi-position and inside guides", {
+    d <- transform(facet_data(), grp = rep(c("G1", "G2"), 10))
+    p_multi <- ggplot2::ggplot(d, ggplot2::aes(x, y, fill = col, colour = grp)) +
+        ggplot2::geom_point(shape = 21, size = 2) +
+        ggplot2::facet_grid(row ~ col) +
+        ggplot2::guides(
+            fill = ggplot2::guide_legend(position = "right"),
+            colour = ggplot2::guide_legend(position = "bottom")
+        ) +
+        ggplot2::theme_bw() +
+        scale_y_break(c(7, 17), scales = "free")
+
+    labs_multi <- drawn_labels(p_multi)
+    expect_equal(sum(labs_multi == "G1"), 1L)
+    expect_equal(sum(labs_multi == "G2"), 1L)
+    expect_equal(sum(labs_multi == "col"), 1L)
+    expect_equal(sum(labs_multi == "grp"), 1L)
+
+    p_inside <- ggplot2::ggplot(d, ggplot2::aes(x, y, fill = col)) +
+        ggplot2::geom_col() +
+        ggplot2::facet_grid(row ~ col) +
+        ggplot2::theme_bw() +
+        ggplot2::theme(legend.position = "inside", legend.position.inside = c(0.85, 0.2)) +
+        scale_y_break(c(7, 17), scales = "free")
+
+    labs_inside <- drawn_labels(p_inside)
+    expect_equal(sum(labs_inside == "col"), 1L)
+})
